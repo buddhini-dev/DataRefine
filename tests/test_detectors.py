@@ -1,7 +1,8 @@
 import numpy as np
 import pandas as pd
-from datatriage.detectors import detect_issues
-from datatriage.models import Rule, Settings
+from datatriage.detectors import detect_issues, find_near_duplicates, proximity_column_kind
+from datatriage.models import FingerprintRule, Rule, Settings
+from datatriage.reporting import analyze
 
 
 def lookup(df, settings=Settings()):
@@ -64,3 +65,31 @@ def test_nullable_csv_text_does_not_compare_na_as_boolean():
     result = lookup(df)
     assert result["whitespace", "text"].rows == (0,)
     assert result["blank_text", "text"].rows == (2,)
+
+
+def test_proximity_column_kind_detection():
+    assert proximity_column_kind(pd.Series(["2025-01-01 10:00:00", "2025-01-01 10:05:00"])) == "datetime"
+    assert proximity_column_kind(pd.Series(pd.to_datetime(["2025-01-01", "2025-01-02"]))) == "datetime"
+    assert proximity_column_kind(pd.Series(["10.5", "11.0"])) == "numeric"
+    assert proximity_column_kind(pd.Series([1, 2, 3])) == "numeric"
+    assert proximity_column_kind(pd.Series(["Alice", "Bob"])) == "unsupported"
+
+
+def test_near_duplicate_detection_does_not_inflate_exact_duplicates():
+    df = pd.DataFrame({
+        "email": ["a@x.com", "a@x.com", "a@x.com", "b@x.com"],
+        "ts": ["2025-01-01 10:00:00", "2025-01-01 10:15:00", "2025-01-01 14:00:00", "2025-01-01 10:05:00"],
+        "amount": [100, 102, 100, 50],
+    })
+    untouched = df.copy(deep=True)
+    fp = FingerprintRule(columns=("email",), proximity_column="ts", proximity_mode="minutes", tolerance=30.0)
+    analysis = analyze(df, Settings(fingerprint_rule=fp))
+    assert df.equals(untouched)
+    assert analysis["overview"]["duplicate_rows"] == 0
+    near_issue = next(i for i in analysis["issues"] if i.kind == "near_duplicate_rows")
+    assert near_issue.rows == (0, 1)
+    assert near_issue.affected_count == 2
+    assert near_issue.percentage == 50.0
+    matched, to_remove = find_near_duplicates(df, fp)
+    assert matched == [0, 1]
+    assert to_remove == [1]

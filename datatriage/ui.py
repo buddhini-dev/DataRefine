@@ -5,10 +5,11 @@ import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
-from .models import Action, Settings
-from .cleaning import ACTION_INFO, GLOBAL_ACTIONS, clean
-from .detectors import DATE_FORMATS
+from .models import Action, FingerprintRule, Recommendation, Settings
+from .cleaning import ACTION_INFO, DEFAULT_PLACEHOLDERS_INPUT, GLOBAL_ACTIONS, clean
+from .detectors import DATE_FORMATS, format_fingerprint_rule, proximity_column_kind
 from .profiling import column_profile, numeric_values
+from .recommendations import generate_recommendations
 from .reporting import analyze, report_dict, json_bytes, csv_bytes, xlsx_bytes
 
 TEAL = "#137C78"
@@ -37,7 +38,7 @@ def score_text(score):
 
 def overview_view(df, analysis):
     stats = analysis["overview"]
-    for column, label, value in zip(st.columns(5), ["Rows", "Columns", "Missing cells", "Duplicate rows", "DataTriage score"],
+    for column, label, value in zip(st.columns(5), ["Rows", "Columns", "Missing cells", "Duplicate rows", "Data quality score"],
                                    [f'{stats["rows"]:,}', stats["columns"], f'{stats["missing_cells"]:,}', stats["duplicate_rows"], score_text(analysis["score"]["overall"])]):
         column.metric(label, value)
     st.caption(f'Missing: {stats["missing_percentage"]:.1f}% · In-memory size: {stats["memory_bytes"] / 1024:.1f} KB · Score is a diagnostic heuristic, not a certification.')
@@ -86,11 +87,17 @@ def issues_view(df, issues):
             st.write(issue.explanation)
             st.caption(f"{issue.percentage:.1f}% affected · {issue.suggested_action}")
             if issue.rows:
-                st.caption("First 100 affected source rows (positions shown below are 1-based, excluding header).")
-                sample = df.iloc[list(issue.rows[:100])].copy()
-                # A separate position table avoids clashing with an uploaded column name.
-                st.write("Row positions:", ", ".join(str(x + 1) for x in issue.rows[:100]))
-                table(sample, 100)
+                if issue.kind == "near_duplicate_rows":
+                    st.caption("Sample near-duplicate source rows (1-based positions, excluding header).")
+                    sample = df.iloc[list(issue.rows[:4])].copy()
+                    st.write("Row positions:", ", ".join(str(x + 1) for x in issue.rows[:100]))
+                    table(sample, 4)
+                else:
+                    st.caption("First 100 affected source rows (positions shown below are 1-based, excluding header).")
+                    sample = df.iloc[list(issue.rows[:100])].copy()
+                    # A separate position table avoids clashing with an uploaded column name.
+                    st.write("Row positions:", ", ".join(str(x + 1) for x in issue.rows[:100]))
+                    table(sample, 100)
 
 
 def explorer_view(df, analysis, settings):
@@ -122,27 +129,168 @@ def explorer_view(df, analysis, settings):
             st.write(f"**{issue.severity} · {issue.kind}** — {issue.affected_count} affected. {issue.explanation}")
 
 
+def fingerprint_settings_view(df: pd.DataFrame) -> FingerprintRule | None:
+    """Render dynamic fingerprint + proximity rule controls for sidebar Analysis settings."""
+    cols = list(df.columns)
+    if "fp_columns" in st.session_state:
+        st.session_state["fp_columns"] = [c for c in st.session_state["fp_columns"] if c in cols]
+    if "fp_proximity_col" in st.session_state and st.session_state["fp_proximity_col"] not in (["None"] + cols):
+        st.session_state["fp_proximity_col"] = "None"
+    with st.expander("Fingerprint duplicate rule"):
+        fp_cols = st.multiselect("Fingerprint columns", cols, key="fp_columns")
+        prox_choice = st.selectbox("Proximity column", ["None"] + cols, key="fp_proximity_col")
+        prox_col = None if prox_choice == "None" else prox_choice
+        prox_mode, tolerance = None, None
+        if prox_col is not None:
+            kind = proximity_column_kind(df[prox_col])
+            if kind == "datetime":
+                prox_mode = "minutes"
+                tolerance = float(st.number_input("Time window (minutes)", min_value=0.0, value=60.0, step=5.0, key="fp_minutes"))
+            elif kind == "numeric":
+                prox_mode = "numeric"
+                tolerance = float(st.number_input("Max numeric difference", min_value=0.0, value=1.0, step=0.5, key="fp_numeric_tol"))
+            else:
+                st.caption("Select a numeric or date/datetime column for proximity tolerance; using exact fingerprint match only.")
+                prox_col = None
+        if not fp_cols:
+            return None
+        return FingerprintRule(tuple(fp_cols), prox_col, prox_mode, tolerance)
+
+
+def _recommendation_action(rec: Recommendation) -> Action:
+    return Action(rec.action_kind, None if rec.action_kind in GLOBAL_ACTIONS else rec.target_column, rec.parameter)
+
+
+def _is_recommendation_added(rec: Recommendation, plan: list[Action]) -> bool:
+    candidate = _recommendation_action(rec)
+    if candidate in plan:
+        return True
+    if rec.action_kind == "remove_outliers":
+        return any(a.kind == "remove_outliers" and a.column == rec.target_column for a in plan)
+    return False
+
+
+def _add_low_risk_suggestions(original: pd.DataFrame, settings: Settings | None = None) -> None:
+    plan = list(st.session_state.plan)
+    for _ in range(100):
+        try:
+            current_df = clean(original, plan).frame if plan else original
+        except ValueError:
+            break
+        recs = generate_recommendations(current_df, settings)
+        low_risk = [r for r in recs if r.action_risk == "low" and r.action_kind != "review_only"]
+        added_this_round = False
+        for rec in low_risk:
+            if _is_recommendation_added(rec, plan):
+                continue
+            candidate = _recommendation_action(rec)
+            try:
+                clean(original, plan + [candidate])
+            except ValueError:
+                continue
+            plan.append(candidate)
+            added_this_round = True
+            break
+        if not added_this_round:
+            break
+    if plan != st.session_state.plan:
+        st.session_state.plan = plan
+        st.session_state.pop("preview", None)
+        st.session_state.pop("applied", None)
+
+
+def _format_plan_parameter(value) -> str:
+    if isinstance(value, FingerprintRule):
+        return format_fingerprint_rule(value)
+    return "" if value is None else str(value)
+
+
 def cleaning_view(original, settings):
+    working_df = original
+    plan_valid = True
+    if st.session_state.plan:
+        try:
+            working_df = clean(original, st.session_state.plan).frame
+        except ValueError as exc:
+            plan_valid = False
+            st.warning(f"Current plan cannot run yet ({exc}). Showing recommendations for the original dataset.")
+    recommendations = generate_recommendations(working_df, settings)
+    with st.expander(f"Recommended cleaning suggestions ({len(recommendations)})", expanded=False):
+        st.caption("Suggestions reflect the current working data after your queued plan steps and never alter the uploaded dataset.")
+        if not recommendations:
+            st.success("No cleaning recommendations for the current data.")
+        else:
+            low_risk_recs = [r for r in recommendations if r.action_risk == "low" and r.action_kind != "review_only" and not _is_recommendation_added(r, st.session_state.plan)]
+            if st.button("Add low-risk suggestions", disabled=not (plan_valid and low_risk_recs)):
+                _add_low_risk_suggestions(original, settings)
+                st.rerun()
+            for idx, rec in enumerate(recommendations):
+                action_label = "Review notice" if rec.action_kind == "review_only" else ACTION_INFO[rec.action_kind][0]
+                risk_badge = "Low risk" if rec.action_risk == "low" else "Review carefully"
+                target_label = f" · `{rec.target_column}`" if rec.target_column else ""
+                with st.container(border=True):
+                    info_col, btn_col = st.columns([5, 1])
+                    info_col.markdown(f"**{action_label}**{target_label} — **{risk_badge}**")
+                    info_col.caption(rec.reason)
+                    if rec.action_kind != "review_only":
+                        already_added = _is_recommendation_added(rec, st.session_state.plan)
+                        btn_label = "Added" if already_added else "+ Add"
+                        if btn_col.button(btn_label, key=f"rec_add_{idx}_{rec.action_kind}_{rec.target_column}", disabled=already_added):
+                            st.session_state.plan.append(_recommendation_action(rec))
+                            st.session_state.pop("preview", None)
+                            st.session_state.pop("applied", None)
+                            st.rerun()
+
     st.subheader("Build a cleaning plan")
     st.caption("Every plan starts from the original upload. Actions run in the listed order. Preview first, then apply explicitly.")
-    with st.form("action_form"):
+    with st.container(border=True):
         left, right = st.columns(2)
         kind = left.selectbox("Action", list(ACTION_INFO), format_func=lambda k: ACTION_INFO[k][0])
-        col = right.selectbox("Target column (ignored for dataset actions)", list(original.columns) or [None])
-        # Show all parameter controls in a form; their applicability is explicit.
-        value = st.text_input("Custom text (only for custom filling)", value="Unknown")
-        date_format = st.selectbox("Date format (only for datetime conversion)", list(DATE_FORMATS))
-        multiplier = st.slider("IQR multiplier (only for outlier removal)", .5, 5.0, settings.iqr_multiplier, .1)
-        if st.form_submit_button("Add action"):
-            param = value if kind == "fill_custom" else DATE_FORMATS[date_format] if kind == "to_datetime" else multiplier if kind == "remove_outliers" else None
-            st.session_state.plan.append(Action(kind, None if kind in GLOBAL_ACTIONS else col, param))
+        if kind in GLOBAL_ACTIONS:
+            col = None
+            right.caption("Applies to the entire dataset (no target column needed).")
+        elif kind == "placeholders_to_nan":
+            cols = list(original.columns)
+            col_options = cols + ["All columns"] if cols and "All columns" not in cols else (cols or [None])
+            chosen = right.selectbox("Target column", col_options)
+            col = None if chosen == "All columns" and "All columns" not in cols else chosen
+        else:
+            col = right.selectbox("Target column", list(original.columns) or [None])
+        st.caption(f"{ACTION_INFO[kind][1]} risk · {ACTION_INFO[kind][2]}")
+        value = st.text_input("Custom text", value="Unknown") if kind == "fill_custom" else None
+        placeholders = st.text_input("Placeholder values", value=DEFAULT_PLACEHOLDERS_INPUT) if kind == "placeholders_to_nan" else None
+        date_format = st.selectbox("Date format", list(DATE_FORMATS)) if kind == "to_datetime" else None
+        multiplier = st.slider("IQR multiplier", .5, 5.0, settings.iqr_multiplier, .1) if kind == "remove_outliers" else None
+        add_disabled = False
+        if kind == "remove_near_duplicates":
+            if settings.fingerprint_rule is None:
+                st.info('No fingerprint duplicate rule is configured. Configure "Fingerprint duplicate rule" in the "Analysis settings" sidebar first.')
+                add_disabled = True
+            else:
+                st.caption(f"Active rule: {format_fingerprint_rule(settings.fingerprint_rule)}")
+        if st.button("Add action", disabled=add_disabled):
+            param = (
+                settings.fingerprint_rule
+                if kind == "remove_near_duplicates"
+                else value
+                if kind == "fill_custom"
+                else placeholders
+                if kind == "placeholders_to_nan"
+                else DATE_FORMATS[date_format]
+                if kind == "to_datetime"
+                else multiplier
+                if kind == "remove_outliers"
+                else None
+            )
+            st.session_state.plan.append(Action(kind, col, param))
             st.session_state.pop("preview", None)
             st.session_state.pop("applied", None)
+            st.rerun()
     plan = st.session_state.plan
     if not plan:
         st.info("No actions selected. Your source data is unchanged.")
         return
-    table(pd.DataFrame([{"Step": n + 1, "Action": ACTION_INFO[a.kind][0], "Column": a.column or "Dataset", "Parameter": str(a.value or ""), "Risk": ACTION_INFO[a.kind][1], "Explanation": ACTION_INFO[a.kind][2]} for n, a in enumerate(plan)]))
+    table(pd.DataFrame([{"Step": n + 1, "Action": ACTION_INFO[a.kind][0], "Column": a.column or ("All columns" if a.kind == "placeholders_to_nan" else "Dataset"), "Parameter": _format_plan_parameter(a.value), "Risk": ACTION_INFO[a.kind][1], "Explanation": ACTION_INFO[a.kind][2]} for n, a in enumerate(plan)]))
     if st.button("Clear plan and applied result"):
         st.session_state.plan = []
         st.session_state.pop("preview", None)
@@ -151,7 +299,10 @@ def cleaning_view(original, settings):
     if st.button("Preview changes", type="primary"):
         try:
             result = clean(original, plan)
-            filtered = replace(settings, rules=tuple(r for r in settings.rules if r.column in result.frame))
+            fp = settings.fingerprint_rule
+            if fp is not None and (any(c not in result.frame for c in fp.columns) or (fp.proximity_column is not None and fp.proximity_column not in result.frame)):
+                fp = None
+            filtered = replace(settings, rules=tuple(r for r in settings.rules if r.column in result.frame), fingerprint_rule=fp)
             for key in list(st.session_state):
                 if key.startswith("accept_"):
                     del st.session_state[key]
@@ -168,7 +319,7 @@ def cleaning_view(original, settings):
     comparison = []
     for label, key in [("Rows", "rows"), ("Columns", "columns"), ("Missing cells", "missing_cells"), ("Duplicate rows", "duplicate_rows")]:
         comparison.append({"Metric": label, "Before": str(before["overview"][key]), "After": str(after["overview"][key])})
-    comparison.append({"Metric": "DataTriage score", "Before": score_text(before["score"]["overall"]), "After": score_text(after["score"]["overall"])})
+    comparison.append({"Metric": "Data quality score", "Before": score_text(before["score"]["overall"]), "After": score_text(after["score"]["overall"])})
     table(pd.DataFrame(comparison))
     st.write(f"**{result.rows_removed:,} rows removed · {result.columns_removed} columns removed · {result.cells_modified:,} surviving cells modified**")
     st.caption("Modified cells count distinct surviving cells with different values. Dtype-only changes and removed cells are excluded; per-step counts can overlap.")
@@ -223,7 +374,7 @@ def methodology_view():
     st.markdown("""
 **Files are processed locally by the running application.** There are no external APIs, tracking integrations or permanent dataset storage. If you host the application on another computer, processing happens on that host. Session memory is not encrypted storage.
 
-**DataTriage quality score** is the equally weighted mean of four components, each from 0 to 100:
+**DataRefine quality score** is the equally weighted mean of four components, each from 0 to 100:
 - **Completeness:** 100 × (1 − missing cells / all cells).
 - **Uniqueness:** 100 × (1 − repeated rows after the first / all rows).
 - **Validity:** 100 × (1 − distinct invalid cells / all cells). Invalid means infinity or failure of an explicitly configured numeric/date/range rule.
@@ -241,5 +392,5 @@ Overlapping findings within a component count once per cell. Components are aver
 
 **Limits:** 10 MB files, 50,000 rows, 200 columns, 2 million cells; XLSX expanded contents limited to 50 MB. Distribution charts sample at most 5,000 values with a fixed seed; metrics use all cells. Table previews are bounded. XLSX formatting, formulas as executable expressions, merged-cell structure and multiple output sheets are not preserved.
 
-DataTriage cannot know arbitrary business meaning. A missing value can be intentional, a repeated row legitimate, a numeric-looking column an identifier. Cleaning needs human judgment. The score is a diagnostic heuristic, not an industry certification or an AI model.
+DataRefine cannot know arbitrary business meaning. A missing value can be intentional, a repeated row legitimate, a numeric-looking column an identifier. Cleaning needs human judgment. The score is a diagnostic heuristic, not an industry certification or an AI model.
 """)

@@ -2,8 +2,8 @@ import pandas as pd
 import numpy as np
 import pytest
 from pandas.testing import assert_frame_equal
-from datatriage.cleaning import clean
-from datatriage.models import Action
+from datatriage.cleaning import ACTION_INFO, clean
+from datatriage.models import Action, FingerprintRule
 
 
 def test_ordered_plan_copy_and_net_counts():
@@ -92,3 +92,123 @@ def test_dtype_only_not_counted_as_value_change():
 def test_actions_after_dropped_column_fail():
     with pytest.raises(ValueError, match="removed"):
         clean(pd.DataFrame({"a": [1]}), [Action("drop_column", "a"), Action("trim", "a")])
+
+
+def test_remove_column_duplicates_keeps_first_per_column_value():
+    df = pd.DataFrame({
+        "customer_id": ["C1", "C1", "C2", "C3", "C2"],
+        "name": ["Alice", "Alice B", "Bob", "Cara", "Bob Two"],
+    })
+    untouched = df.copy(deep=True)
+    result = clean(df, [Action("remove_column_duplicates", "customer_id")])
+    assert_frame_equal(df, untouched)
+    assert result.frame["customer_id"].tolist() == ["C1", "C2", "C3"]
+    assert result.frame["name"].tolist() == ["Alice", "Bob", "Cara"]
+    assert result.rows_removed == 2
+    assert result.cells_modified == 0
+    assert result.log[0]["action"] == "remove_column_duplicates"
+    assert result.log[0]["column"] == "customer_id"
+    assert result.log[0]["rows_removed"] == 2
+
+    exact = clean(df, [Action("remove_duplicates")])
+    assert exact.rows_removed == 0
+
+
+def test_remove_column_duplicates_requires_existing_column():
+    df = pd.DataFrame({"a": [1, 1]})
+    with pytest.raises(ValueError, match="missing or previously removed"):
+        clean(df, [Action("remove_column_duplicates", "missing")])
+    with pytest.raises(ValueError, match="missing or previously removed"):
+        clean(df, [Action("remove_column_duplicates")])
+
+
+def test_trim_whitespace_strips_and_converts_blank_to_missing():
+    df = pd.DataFrame({"a": ["  hello ", "   ", "\t\n", None, "world"], "b": [" ", "  ", "", None, "\t"]})
+    untouched = df.copy(deep=True)
+    result = clean(df, [
+        Action("trim_whitespace", "a"),
+        Action("trim_whitespace", "b"),
+        Action("remove_empty_columns"),
+    ])
+    assert_frame_equal(df, untouched)
+    assert result.frame.columns.tolist() == ["a"]
+    assert result.frame["a"].iloc[0] == "hello"
+    assert pd.isna(result.frame["a"].iloc[1])
+    assert pd.isna(result.frame["a"].iloc[2])
+    assert pd.isna(result.frame["a"].iloc[3])
+    assert result.frame["a"].iloc[4] == "world"
+    assert result.columns_removed == 1
+
+
+def test_duplicate_action_order_in_action_info():
+    keys = list(ACTION_INFO)
+    assert keys[:3] == ["remove_duplicates", "remove_near_duplicates", "remove_column_duplicates"]
+    assert [ACTION_INFO[k][0] for k in keys[:3]] == [
+        "Remove exact duplicate rows",
+        "Remove near-duplicate rows (fingerprint rule)",
+        "Remove duplicate rows by key column",
+    ]
+
+
+def test_remove_near_duplicates_minutes_numeric_and_fingerprint_only():
+    df = pd.DataFrame({
+        "email": ["a@x.com", "a@x.com", "a@x.com", "b@x.com", "b@x.com"],
+        "ts": ["2025-01-01 10:00:00", "2025-01-01 10:15:00", "2025-01-01 14:00:00", "2025-01-01 09:00:00", "2025-01-01 09:05:00"],
+        "amount": [100.0, 100.5, 105.0, 20.0, 25.0],
+    })
+    untouched = df.copy(deep=True)
+
+    # Minutes window keeps first occurrence within 30 min and keeps 14:00 row intact.
+    res_min = clean(df, [Action("remove_near_duplicates", value=FingerprintRule(("email",), "ts", "minutes", 30.0))])
+    assert_frame_equal(df, untouched)
+    assert res_min.rows_removed == 2
+    assert res_min.frame["ts"].tolist() == ["2025-01-01 10:00:00", "2025-01-01 14:00:00", "2025-01-01 09:00:00"]
+
+    # Numeric tolerance keeps row within 1.0 of first occurrence and keeps 105.0 & 25.0 intact.
+    res_num = clean(df, [Action("remove_near_duplicates", value=FingerprintRule(("email",), "amount", "numeric", 1.0))])
+    assert_frame_equal(df, untouched)
+    assert res_num.rows_removed == 1
+    assert res_num.frame["amount"].tolist() == [100.0, 105.0, 20.0, 25.0]
+
+    # Fingerprint-only keeps first occurrence per fingerprint.
+    res_fp = clean(df, [Action("remove_near_duplicates", value=FingerprintRule(("email",)))])
+    assert res_fp.rows_removed == 3
+    assert res_fp.frame["email"].tolist() == ["a@x.com", "b@x.com"]
+
+
+def test_remove_near_duplicates_requires_configured_rule():
+    with pytest.raises(ValueError, match="Configure a fingerprint duplicate rule"):
+        clean(pd.DataFrame({"a": [1, 1]}), [Action("remove_near_duplicates")])
+
+
+def test_placeholders_to_nan_defaults_custom_whitespace_and_scope():
+    df = pd.DataFrame({
+        "a": [" N/A ", "na", "null", "NONE", "", "-", "--", "?", "valid", 0],
+        "b": ["TBD", "missing\n"[:7], "keep", "n/a", "NULL", "None", "  --  ", " ? ", "ok", 42],
+    })
+    untouched = df.copy(deep=True)
+
+    # Single-column default placeholders
+    single = clean(df, [Action("placeholders_to_nan", "a")])
+    assert_frame_equal(df, untouched)
+    assert single.frame["a"].iloc[:8].isna().all()
+    assert single.frame["a"].iloc[8] == "valid"
+    assert single.frame["a"].iloc[9] == 0
+    assert single.frame["b"].iloc[0] == "TBD"
+    assert single.frame["b"].iloc[3] == "n/a"
+
+    # All-columns (column=None) with comma/newline custom placeholders + case/whitespace matching
+    all_cols = clean(df, [Action("placeholders_to_nan", None, "  tbd , MISSING\nCUSTOM ")])
+    assert_frame_equal(df, untouched)
+    assert all_cols.frame["a"].iloc[:8].isna().all()
+    assert all_cols.frame["b"].iloc[0] is np.nan or pd.isna(all_cols.frame["b"].iloc[0])
+    assert pd.isna(all_cols.frame["b"].iloc[1])
+    assert all_cols.frame["b"].iloc[2] == "keep"
+    assert all_cols.frame["b"].iloc[3:8].isna().all()
+    assert all_cols.frame["b"].iloc[8] == "ok"
+    assert all_cols.frame["b"].iloc[9] == 42
+
+
+def test_placeholders_to_nan_rejects_missing_column():
+    with pytest.raises(ValueError, match="missing or previously removed"):
+        clean(pd.DataFrame({"a": ["N/A"]}), [Action("placeholders_to_nan", "nope")])

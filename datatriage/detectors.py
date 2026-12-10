@@ -1,8 +1,9 @@
 """Explicit heuristics with affected row positions and human-readable reasons."""
+from bisect import bisect_left
 import re
 import numpy as np
 import pandas as pd
-from .models import Issue, Settings
+from .models import FingerprintRule, Issue, Settings
 from .profiling import inferred_type, numeric_values, outlier_mask
 from .validation import validate_frame, validate_settings
 
@@ -12,6 +13,105 @@ DATE_FORMATS = {"ISO (2024-12-31)": "%Y-%m-%d", "Day first (31/12/2024)": "%d/%m
 def date_values(series: pd.Series, date_format: str) -> pd.Series:
     # exact parsing; explicit format resolves ambiguous day/month ordering.
     return pd.to_datetime(series, format=date_format, errors="coerce", exact=True)
+
+
+def proximity_column_kind(series: pd.Series) -> str:
+    """Return 'datetime', 'numeric', or 'unsupported' for a candidate proximity column."""
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return "datetime"
+    if pd.api.types.is_bool_dtype(series):
+        return "unsupported"
+    if pd.api.types.is_numeric_dtype(series):
+        return "numeric"
+    nonnull = series.dropna()
+    if nonnull.empty or nonnull.map(lambda v: isinstance(v, (bool, np.bool_))).all():
+        return "unsupported"
+    nums = numeric_values(nonnull)
+    if float(nums.notna().mean()) >= 0.5 and np.isfinite(nums.dropna()).any():
+        return "numeric"
+    str_vals = nonnull[nonnull.map(lambda v: isinstance(v, str))].map(lambda v: v.strip())
+    if not str_vals.empty:
+        date_like = str_vals.map(lambda v: bool(re.match(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[T\s].*)?$|^\d{1,2}/\d{1,2}/\d{4}(?:\s.*)?$", v)))
+        if float(date_like.mean()) >= 0.5:
+            return "datetime"
+        parsed = pd.to_datetime(str_vals, format="mixed", errors="coerce")
+        if float(parsed.notna().mean()) >= 0.5:
+            return "datetime"
+    return "unsupported"
+
+
+def format_fingerprint_rule(fp: FingerprintRule) -> str:
+    cols = ", ".join(fp.columns)
+    if fp.proximity_column is None:
+        return f"Fingerprint [{cols}] (exact key match)"
+    unit = "min" if fp.proximity_mode == "minutes" else "max diff"
+    tol = f"{fp.tolerance:g}" if fp.tolerance is not None else "0"
+    return f"Fingerprint [{cols}] · Proximity `{fp.proximity_column}` (≤ {tol} {unit})"
+
+
+def _proximity_numeric_values(series: pd.Series, mode: str) -> pd.Series:
+    if mode == "minutes":
+        dt = series if pd.api.types.is_datetime64_any_dtype(series) else pd.to_datetime(series, format="mixed", errors="coerce")
+        vals = pd.Series(np.nan, index=series.index, dtype=float)
+        valid = dt.notna()
+        if valid.any():
+            vals.loc[valid] = dt.loc[valid].astype("int64") / 60_000_000_000.0
+        return vals
+    vals = numeric_values(series)
+    return vals.where(np.isfinite(vals), np.nan)
+
+
+def find_near_duplicates(df: pd.DataFrame, fp: FingerprintRule) -> tuple[list[int], list[int]]:
+    """Return sorted 0-based (matched_positions, duplicate_positions_to_remove) without mutating df."""
+    if df.empty or not fp.columns:
+        return [], []
+    fp_cols = list(fp.columns)
+    has_any_key = df[fp_cols].notna().any(axis=1)
+    if not has_any_key.any():
+        return [], []
+
+    # Map original positional index 0..len(df)-1 safely regardless of DataFrame index labels.
+    work = df[fp_cols].copy()
+    work["__pos__"] = np.arange(len(df), dtype=int)
+    valid_work = work.loc[has_any_key]
+    prox_vals = None
+    if fp.proximity_column is not None and fp.proximity_mode in {"minutes", "numeric"} and fp.tolerance is not None:
+        prox_vals = _proximity_numeric_values(df[fp.proximity_column], fp.proximity_mode).to_numpy()
+
+    matched: set[int] = set()
+    to_remove: list[int] = []
+    tol = float(fp.tolerance) if fp.tolerance is not None else 0.0
+
+    for _, group in valid_work.groupby(fp_cols, dropna=False, sort=False):
+        positions = group["__pos__"].tolist()
+        if len(positions) < 2:
+            continue
+        if prox_vals is None:
+            matched.update(positions)
+            to_remove.extend(positions[1:])
+            continue
+
+        # Keep first occurrence within tolerance in row order; leave rows outside tolerance intact.
+        kept_vals: list[float] = []
+        kept_rows: list[int] = []
+        for pos in positions:
+            val = prox_vals[pos]
+            if np.isnan(val):
+                continue
+            insert_at = bisect_left(kept_vals, val)
+            anchor_candidates: list[int] = []
+            for neighbor in (insert_at - 1, insert_at):
+                if 0 <= neighbor < len(kept_vals) and abs(val - kept_vals[neighbor]) <= tol:
+                    anchor_candidates.append(kept_rows[neighbor])
+            if anchor_candidates:
+                matched.add(min(anchor_candidates))
+                matched.add(pos)
+                to_remove.append(pos)
+            else:
+                kept_vals.insert(insert_at, float(val))
+                kept_rows.insert(insert_at, pos)
+
+    return sorted(matched), sorted(to_remove)
 
 
 def detect_issues(df: pd.DataFrame, settings: Settings = Settings(), notes: list[str] | None = None) -> list[Issue]:
@@ -96,4 +196,20 @@ def detect_issues(df: pd.DataFrame, settings: Settings = Settings(), notes: list
     for note in notes or []:
         if note.startswith("Duplicate column name"):
             issues.append(Issue("duplicate_header", None, "MEDIUM", 1, 100 / max(len(df.columns), 1), note, "Import names were made unique to preserve every column.", (), "columns"))
+    if settings.fingerprint_rule is not None and len(df.columns):
+        fp = settings.fingerprint_rule
+        matched, duplicate_rows = find_near_duplicates(df, fp)
+        if matched:
+            add(
+                "near_duplicate_rows",
+                None,
+                "MEDIUM",
+                np.isin(np.arange(len(df)), matched),
+                f"{len(matched):,} row(s) involved in near-duplicate groups ({len(duplicate_rows):,} extra row(s) beyond first occurrences) under {format_fingerprint_rule(fp)}.",
+                "Review sample rows and optionally remove near-duplicate rows in Cleaning.",
+                "rows",
+            )
     return issues
+
+
+from .recommendations import _is_identifier_like, generate_recommendations  # noqa: E402, F401

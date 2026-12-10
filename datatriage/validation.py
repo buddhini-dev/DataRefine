@@ -33,3 +33,14 @@ def validate_settings(df: pd.DataFrame, settings: Settings) -> None:
             raise ValueError("Range bounds must be finite.")
         if rule.minimum is not None and rule.maximum is not None and rule.minimum > rule.maximum:
             raise ValueError("Minimum cannot exceed maximum.")
+    if settings.fingerprint_rule is not None:
+        fp = settings.fingerprint_rule
+        if not fp.columns or any(col not in df for col in fp.columns):
+            raise ValueError("Fingerprint rule must reference existing dataset columns.")
+        if fp.proximity_column is not None:
+            if fp.proximity_column not in df:
+                raise ValueError(f"Fingerprint proximity column does not exist: {fp.proximity_column}")
+            if fp.proximity_mode not in {"minutes", "numeric"}:
+                raise ValueError("Unsupported fingerprint proximity mode.")
+            if fp.tolerance is None or not math.isfinite(fp.tolerance) or fp.tolerance < 0:
+                raise ValueError("Fingerprint proximity tolerance must be a non-negative finite number.")

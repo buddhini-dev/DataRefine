@@ -6,10 +6,10 @@ from datatriage.models import Settings, Rule
 from datatriage.loading import load_data, sheet_names
 from datatriage.detectors import DATE_FORMATS
 from datatriage.reporting import analyze
-from datatriage.ui import overview_view, issues_view, explorer_view, cleaning_view, report_view, methodology_view
+from datatriage.ui import overview_view, issues_view, explorer_view, cleaning_view, report_view, methodology_view, fingerprint_settings_view
 
 ROOT = Path(__file__).parent
-st.set_page_config(page_title="DataTriage · Data quality", page_icon="🔎", layout="wide")
+st.set_page_config(page_title="DataRefine · Data quality", page_icon="🔎", layout="wide")
 st.markdown("""<style>
 .block-container {padding-top:3.7rem; max-width:1440px;}
 h1 {letter-spacing:-.045em;}
@@ -19,7 +19,7 @@ h1 {letter-spacing:-.045em;}
 .stButton button, .stDownloadButton button {border-radius:8px;}
 </style>""", unsafe_allow_html=True)
 
-st.title("DataTriage")
+st.title("DataRefine")
 st.markdown("### Data quality analyzer & safe cleaning assistant")
 st.caption("Inspect CSV and Excel datasets, understand quality problems and preview cleaning actions before applying them.")
 
@@ -58,7 +58,7 @@ if st.session_state.get("source_key") != source_key:
         st.error(str(exc))
         st.stop()
     for key in list(st.session_state):
-        if key.startswith(("accept_", "rule_", "analysis", "preview", "applied")):
+        if key.startswith(("accept_", "rule_", "fp_", "analysis", "preview", "applied")):
             del st.session_state[key]
     st.session_state.update(source_key=source_key, loaded=loaded, plan=[], rules=[])
 
@@ -94,7 +94,8 @@ with st.sidebar:
             st.session_state.rules = []
         for rule in st.session_state.rules:
             st.caption(f"{rule.column}: {rule.kind}" + (f" ({rule.date_format})" if rule.kind == "date" else ""))
-    settings = Settings(multiplier, rules=tuple(base_rules + st.session_state.rules))
+    fp_rule = fingerprint_settings_view(df)
+    settings = Settings(multiplier, rules=tuple(base_rules + st.session_state.rules), fingerprint_rule=fp_rule)
     if base_rules:
         st.caption("Demo rules: " + "; ".join(f"{r.column}: {r.kind}" for r in base_rules))
 

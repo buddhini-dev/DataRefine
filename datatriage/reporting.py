@@ -1,5 +1,5 @@
 """Strict JSON reports and formula-safe spreadsheet exports."""
-from dataclasses import asdict, replace
+from dataclasses import asdict, is_dataclass, replace
 from datetime import datetime, timezone
 from io import BytesIO
 import json
@@ -29,10 +29,18 @@ def report_dict(original: pd.DataFrame, result: CleaningResult | None, settings:
             item["rows_truncated"] = len(issue.rows) > 100
             serialized.append(item)
         return {"overview": analysis["overview"], "score": analysis["score"], "issues": serialized}
-    after_settings = replace(settings, rules=tuple(r for r in settings.rules if result is None or r.column in result.frame))
+    fp = settings.fingerprint_rule
+    if result is not None and fp is not None:
+        if any(c not in result.frame for c in fp.columns) or (fp.proximity_column is not None and fp.proximity_column not in result.frame):
+            fp = None
+    after_settings = replace(
+        settings,
+        rules=tuple(r for r in settings.rules if result is None or r.column in result.frame),
+        fingerprint_rule=fp if result is not None else settings.fingerprint_rule,
+    )
     return {
         "schema_version": 1, "generated_at": datetime.now(timezone.utc).isoformat(),
-        "application": "DataTriage", "source_notes": notes or [],
+        "application": "DataRefine", "source_notes": notes or [],
         "settings": asdict(settings), "row_positions": "Zero-based positions within the corresponding before/after dataset; first 100 per issue.",
         "before": summary(original, settings),
         "after": summary(result.frame.reset_index(drop=True), after_settings) if result is not None else None,
@@ -45,6 +53,8 @@ def report_dict(original: pd.DataFrame, result: CleaningResult | None, settings:
 
 def json_bytes(report: dict) -> bytes:
     def encode(value):
+        if is_dataclass(value):
+            return asdict(value)
         if isinstance(value, np.generic):
             return value.item()
         raise TypeError(f"Cannot serialize {type(value).__name__}")

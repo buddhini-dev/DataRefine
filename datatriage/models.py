@@ -14,10 +14,19 @@ class Rule:
 
 
 @dataclass(frozen=True)
+class FingerprintRule:
+    columns: tuple[str, ...]
+    proximity_column: str | None = None
+    proximity_mode: str | None = None  # "minutes", "numeric", or None
+    tolerance: float | None = None
+
+
+@dataclass(frozen=True)
 class Settings:
     iqr_multiplier: float = 1.5
     almost_empty: float = 0.95
     rules: tuple[Rule, ...] = ()
+    fingerprint_rule: FingerprintRule | None = None
 
 
 @dataclass(frozen=True)
@@ -41,9 +50,20 @@ class LoadedData:
 
 @dataclass(frozen=True)
 class Action:
-    kind: str
+    kind: str  # includes trim_whitespace, placeholders_to_nan, remove_duplicates, remove_near_duplicates, remove_column_duplicates, etc.
     column: str | None = None
     value: Any = None
+
+
+@dataclass(frozen=True)
+class Recommendation:
+    action_kind: str
+    target_column: str | None
+    confidence: str  # "high" or "medium"
+    action_risk: str  # "low" or "review"
+    reason: str
+    priority: int
+    parameter: Any = None
 
 
 @dataclass
