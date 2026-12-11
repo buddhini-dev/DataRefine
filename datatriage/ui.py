@@ -282,15 +282,69 @@ def cleaning_view(original, settings):
                 if kind == "remove_outliers"
                 else None
             )
-            st.session_state.plan.append(Action(kind, col, param))
-            st.session_state.pop("preview", None)
-            st.session_state.pop("applied", None)
-            st.rerun()
+            candidate = Action(kind, col, param)
+            if candidate in st.session_state.plan:
+                st.warning(
+                    "Duplicate step — this action, column and parameter are already in the plan."
+                )
+            else:
+                st.session_state.plan.append(candidate)
+                st.session_state.pop("preview", None)
+                st.session_state.pop("applied", None)
+                st.rerun()
     plan = st.session_state.plan
     if not plan:
         st.info("No actions selected. Your source data is unchanged.")
         return
-    table(pd.DataFrame([{"Step": n + 1, "Action": ACTION_INFO[a.kind][0], "Column": a.column or ("All columns" if a.kind == "placeholders_to_nan" else "Dataset"), "Parameter": _format_plan_parameter(a.value), "Risk": ACTION_INFO[a.kind][1], "Explanation": ACTION_INFO[a.kind][2]} for n, a in enumerate(plan)]))
+    table(
+        pd.DataFrame(
+            [
+                {
+                    "Step": n + 1,
+                    "Action": ACTION_INFO[a.kind][0],
+                    "Column": a.column
+                    or ("All columns" if a.kind == "placeholders_to_nan" else "Dataset"),
+                    "Parameter": _format_plan_parameter(a.value),
+                    "Risk": ACTION_INFO[a.kind][1],
+                    "Explanation": ACTION_INFO[a.kind][2],
+                }
+                for n, a in enumerate(plan)
+            ]
+        )
+    )
+    sel_labels = [
+        f"Step {n + 1}: {ACTION_INFO[a.kind][0]} ({a.column or ('All columns' if a.kind == 'placeholders_to_nan' else 'Dataset')})"
+        for n, a in enumerate(plan)
+    ]
+    bar = st.columns([3, 0.7, 0.7, 0.9], vertical_alignment="center")
+    picked = bar[0].selectbox(
+        "Select step",
+        sel_labels,
+        label_visibility="collapsed",
+        key="plan_select_step",
+    )
+    idx = sel_labels.index(picked)
+    if bar[1].button("↑", disabled=idx == 0, help="Move step up", key="plan_move_up"):
+        st.session_state.plan[idx], st.session_state.plan[idx - 1] = (
+            st.session_state.plan[idx - 1],
+            st.session_state.plan[idx],
+        )
+        st.session_state.pop("preview", None)
+        st.session_state.pop("applied", None)
+        st.rerun()
+    if bar[2].button("↓", disabled=idx == len(plan) - 1, help="Move step down", key="plan_move_down"):
+        st.session_state.plan[idx], st.session_state.plan[idx + 1] = (
+            st.session_state.plan[idx + 1],
+            st.session_state.plan[idx],
+        )
+        st.session_state.pop("preview", None)
+        st.session_state.pop("applied", None)
+        st.rerun()
+    if bar[3].button("Remove", help="Remove this step", key="plan_remove_step"):
+        st.session_state.plan.pop(idx)
+        st.session_state.pop("preview", None)
+        st.session_state.pop("applied", None)
+        st.rerun()
     if st.button("Clear plan and applied result"):
         st.session_state.plan = []
         st.session_state.pop("preview", None)
